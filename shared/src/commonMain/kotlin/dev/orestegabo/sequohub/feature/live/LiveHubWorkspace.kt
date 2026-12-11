@@ -39,6 +39,8 @@ import dev.orestegabo.sequohub.feature.settings.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+private const val AccountDeletionRequestPath = "/api/account/deletion-requests"
+
 @Composable
 fun HubSessionGate(settings: SettingsUiState, onSettingsChange: (SettingsUiState) -> Unit,
     onGoogleSignIn: suspend () -> GoogleSignInResult, onExploreDemo: () -> Unit) {
@@ -50,7 +52,21 @@ fun HubSessionGate(settings: SettingsUiState, onSettingsChange: (SettingsUiState
     var restoring by remember { mutableStateOf(true) }; var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }; var legal by remember { mutableStateOf(false) }
     var fixture by remember { mutableStateOf(HubFixtureAccess()) }
+    var showDeletionReceipt by remember { mutableStateOf(false) }
     fun t(en: String, fr: String) = if(settings.language == AppLanguage.French) fr else en
+
+    fun signOut(deletionRequested: Boolean) {
+        scope.launch {
+            try {
+                session.logout()
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+            } finally {
+                user = null
+                showDeletionReceipt = deletionRequested
+            }
+        }
+    }
     DisposableEffect(session) { onDispose { session.close(); google.close() } }
     LaunchedEffect(session) {
         try { user = session.restore() } catch(e: Exception) { if(e is CancellationException) throw e; error = hubFailure(e, settings.language) }
@@ -59,9 +75,9 @@ fun HubSessionGate(settings: SettingsUiState, onSettingsChange: (SettingsUiState
     }
     if (restoring) { Box(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp)) { Text(t("Checking saved session…", "Vérification de la session…")) }; return }
     user?.let { actual ->
-        key(actual.id) { LiveHubWorkspace(session, actual, settings, onSettingsChange) {
-            scope.launch { try { session.logout() } catch(e: Exception) { if(e is CancellationException) throw e } finally { user = null } }
-        } }
+        key(actual.id) {
+            LiveHubWorkspace(session, actual, settings, onSettingsChange, onSignOut = ::signOut)
+        }
         return
     }
     if (legal) { HubBackHandler(true) { legal = false }; LegalScreen(onBack = { legal = false }); return }
@@ -95,12 +111,20 @@ fun HubSessionGate(settings: SettingsUiState, onSettingsChange: (SettingsUiState
             TextButton(enabled = !busy, onClick = onExploreDemo) { Text(t("Explore demo · sample data only", "Explorer la démo · données fictives")) }
         } }
     }
+    if (showDeletionReceipt) {
+        AlertDialog(
+            onDismissRequest = { showDeletionReceipt = false },
+            title = { Text(t("Deletion request received", "Demande de suppression reçue")) },
+            text = { Text(t("You have been signed out.", "Vous êtes déconnecté.")) },
+            confirmButton = { TextButton(onClick = { showDeletionReceipt = false }) { Text("OK") } },
+        )
+    }
     error?.let { message -> AlertDialog(onDismissRequest = { error = null }, title = { Text(t("Sign-in unavailable", "Connexion indisponible")) }, text = { Text(message) }, confirmButton = { TextButton(onClick = { error = null }) { Text("OK") } }) }
 }
 
 @Composable
 private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, settings: SettingsUiState,
-    onSettingsChange: (SettingsUiState) -> Unit, onLogout: () -> Unit) {
+    onSettingsChange: (SettingsUiState) -> Unit, onSignOut: (deletionRequested: Boolean) -> Unit) {
     val repository = remember(session) { LiveScopedHubRepository(session) }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -119,7 +143,7 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
     var preferenceError by remember { mutableStateOf<String?>(null) }
     var exceptionDate by remember { mutableStateOf("") }; var exceptionClosed by remember { mutableStateOf(true) }
     var exceptionOpens by remember { mutableStateOf("") }; var exceptionCloses by remember { mutableStateOf("") }; var exceptionReason by remember { mutableStateOf("") }
-    var deletionConfirmation by remember { mutableStateOf("") }; var deletionReason by remember { mutableStateOf("") }
+    var deletionReason by remember { mutableStateOf("") }
 
     var generation by remember { mutableStateOf(0) }
     fun t(en: String, fr: String) = if(settings.language == AppLanguage.French) fr else en
@@ -150,22 +174,59 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
         } catch(e: Exception) { if(e is CancellationException) throw e; if(generation == expected) error = hubFailure(e, settings.language) }
         finally { if(generation == expected) busy = false } }
     }
+    fun signOut(deletionRequested: Boolean = false) {
+        generation++
+        busy = true
+        snapshot = null
+        selected = null
+        inbox = null
+        pending = null
+        deletionReason = ""
+        clearCredential()
+        onSignOut(deletionRequested)
+    }
+
     fun runWrite(intent: HubWriteIntent) {
-        val target = site ?: return; val expected = generation
-        if (busy) return
-        pending = intent; busy = true; error = null; notice = null
-        scope.launch { try {
-            repository.write(intent)
-            snapshot = null; selected = null; clearCredential()
-            load(target, expected)
-            if(generation == expected) { pending = null; notice = if(intent.path == "/api/account/deletion-requests") t("Deletion request recorded for review. Your account has not been erased.", "Demande de suppression enregistrée pour examen. Votre compte n’est pas effacé.") else t("Recorded successfully.", "Enregistré avec succès.") }
-        } catch(e: Exception) {
-            if(e is CancellationException) throw e
-            if(generation == expected) {
-                snapshot = null; selected = null; hours = null; clearCredential(); error = hubFailure(e, settings.language)
-                if(e is SequoApiException && e.statusCode in setOf(400, 401, 403, 404, 409, 422)) pending = null
+        val isDeletionRequest = intent.path == AccountDeletionRequestPath
+        val target = site
+        if (busy || (target == null && !isDeletionRequest)) return
+        val expected = generation
+        pending = intent
+        busy = true
+        error = null
+        notice = null
+        scope.launch {
+            try {
+                repository.write(intent)
+                if (generation != expected) return@launch
+                if (isDeletionRequest) {
+                    signOut(deletionRequested = true)
+                    return@launch
+                }
+                snapshot = null
+                selected = null
+                clearCredential()
+                if (target != null) load(target, expected)
+                if (generation == expected) {
+                    pending = null
+                    notice = t("Recorded successfully.", "Enregistré avec succès.")
+                }
+            } catch (errorThrown: Exception) {
+                if (errorThrown is CancellationException) throw errorThrown
+                if (generation == expected) {
+                    snapshot = null
+                    selected = null
+                    hours = null
+                    clearCredential()
+                    error = hubFailure(errorThrown, settings.language)
+                    if (errorThrown is SequoApiException && errorThrown.statusCode in setOf(400, 401, 403, 404, 409, 422)) {
+                        pending = null
+                    }
+                }
+            } finally {
+                if (generation == expected) busy = false
             }
-        } finally { if(generation == expected) busy = false } }
+        }
     }
     LaunchedEffect(repository) {
         refresh()
@@ -188,7 +249,7 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
                 IconButton(enabled = !busy, onClick = { refresh() }) {
                     Icon(Icons.Filled.Refresh, contentDescription = t("Refresh", "Actualiser"))
                 }
-                IconButton(enabled = !busy, onClick = { snapshot = null; inbox = null; pending = null; clearCredential(); onLogout() }) {
+                IconButton(enabled = !busy, onClick = { signOut() }) {
                     Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = t("Sign out", "Se déconnecter"))
                 }
             },
@@ -349,14 +410,18 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
                         try { repository.setLockerMaintenance(actual.site.id, slot.lockerId, slot.status != "MAINTENANCE"); load(actual.site, generation) } catch(e: Exception) { if(e is CancellationException) throw e; snapshot = null; error = hubFailure(e, settings.language) } finally { busy = false }
                     } }) { Text(if(slot.status == "MAINTENANCE") t("Available", "Disponible") else t("Maintenance", "Maintenance")) } } }
                     Text(t("For batch collection, push setup or refund decisions, contact SEQUO operations.", "Pour les lots de collecte, les notifications push et les décisions de remboursement, contactez les opérations SEQUO."))
-                    Text(t("Account deletion request", "Demande de suppression du compte"), style = MaterialTheme.typography.titleMedium)
-                    Text(t("SEQUO reviews the request. Submission does not immediately erase your account or operational records.", "SEQUO examine la demande. Son envoi n’efface pas immédiatement votre compte ni les enregistrements opérationnels."))
-                    HubTextField(deletionReason, { deletionReason = it.take(500) }, label = { Text(t("Reason (optional)", "Motif (facultatif)")) }, modifier = Modifier.fillMaxWidth())
-                    HubTextField(deletionConfirmation, { deletionConfirmation = it.take(32) }, label = { Text("DELETE_MY_ACCOUNT") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedButton(enabled = !busy && pending == null && deletionConfirmation == "DELETE_MY_ACCOUNT", onClick = { confirmation = repository.deletionIntent(deletionConfirmation, deletionReason) }) { Text(t("Request account deletion", "Demander la suppression du compte")) }
-                    TextButton(onClick = { legal = true }) { Text(t("Privacy and terms", "Confidentialité et conditions")) }
-                    TextButton(enabled = !busy, onClick = { snapshot = null; inbox = null; pending = null; clearCredential(); onLogout() }) { Text(t("Sign out", "Se déconnecter")) }
                 }
+            }
+            if (tab == 3) {
+                Text(t("Account deletion request", "Demande de suppression du compte"), style = MaterialTheme.typography.titleMedium)
+                Text(t("Submitting this request signs you out.", "L’envoi de cette demande vous déconnecte."))
+                HubTextField(deletionReason, { deletionReason = it.take(500) }, label = { Text(t("Reason (optional)", "Motif (facultatif)")) }, modifier = Modifier.fillMaxWidth())
+                OutlinedButton(
+                    enabled = !busy && pending == null,
+                    onClick = { confirmation = repository.deletionIntent("DELETE_MY_ACCOUNT", deletionReason) },
+                ) { Text(t("Request account deletion", "Demander la suppression du compte")) }
+                TextButton(onClick = { legal = true }) { Text(t("Privacy and terms", "Confidentialité et conditions")) }
+                TextButton(enabled = !busy, onClick = { signOut() }) { Text(t("Sign out", "Se déconnecter")) }
             }
         }
         SequoNavigationBar(
@@ -381,7 +446,27 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
     }, confirmButton = { TextButton(enabled = !busy && pending == null && identity && raw.isNotBlank() && parcel.status in setOf("Deposited", "Delayed", "ReturnToSellerReview"), onClick = {
         try { confirmation = repository.releaseIntent(parcel.relayPointId, parcel.id, raw, qr, identity) } catch(e: Exception) { error = hubFailure(e, settings.language) }
     }) { Text(t("Confirm handoff", "Confirmer la remise")) } }, dismissButton = { TextButton(enabled = !busy, onClick = { selected = null; clearCredential() }) { Text(t("Close", "Fermer")) } }) }
-    confirmation?.let { intent -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text(if(intent.path == "/api/account/deletion-requests") t("Confirm account deletion request", "Confirmer la demande de suppression") else t("Confirm physical operation", "Confirmer l'opération physique")) }, text = { Text(if(intent.path == "/api/account/deletion-requests") t("Submit your account deletion request for SEQUO review? This does not immediately erase your account.", "Envoyer la demande de suppression à SEQUO pour examen ? Le compte n’est pas effacé immédiatement.") else t("Confirm that this operation was physically completed at the selected relay. The server will validate the credential, ownership and current state.", "Confirmez que l'opération est réalisée physiquement dans le relais sélectionné. Le serveur vérifie le code, l'affectation et l'état courant.")) }, confirmButton = { TextButton(onClick = { confirmation = null; runWrite(intent) }) { Text(t("Confirm", "Confirmer")) } }, dismissButton = { TextButton(onClick = { confirmation = null }) { Text(t("Cancel", "Annuler")) } }) }
+    confirmation?.let { intent ->
+        val isDeletionRequest = intent.path == AccountDeletionRequestPath
+        AlertDialog(
+            onDismissRequest = { confirmation = null },
+            title = {
+                Text(if (isDeletionRequest) t("Confirm deletion request", "Confirmer la demande de suppression")
+                    else t("Confirm physical operation", "Confirmer l'opération physique"))
+            },
+            text = {
+                Text(if (isDeletionRequest) t("Send your deletion request and sign out?", "Envoyer la demande et vous déconnecter ?")
+                    else t("Confirm that this operation was physically completed at the selected relay. The server will validate the credential, ownership and current state.",
+                        "Confirmez que l'opération est réalisée physiquement dans le relais sélectionné. Le serveur vérifie le code, l'affectation et l'état courant."))
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmation = null; runWrite(intent) }) { Text(t("Confirm", "Confirmer")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmation = null }) { Text(t("Cancel", "Annuler")) }
+            },
+        )
+    }
 }
 
 private fun hubFailure(error: Throwable, language: AppLanguage): String {
