@@ -19,6 +19,24 @@ import kotlinx.serialization.json.*
 import kotlin.test.*
 
 class LiveHubRepositoryTest {
+    @Test
+    fun storageFeeRequiresAssessmentEvidenceForZero() {
+        fun amount(fields: String): Int? =
+            Json.decodeFromString(
+                HubScanResolutionResponse.serializer(),
+                """{"workflowType":"CUSTOMER_PICKUP"$fields}""",
+            ).assessedStorageFeeCfa
+
+        assertNull(amount(""))
+        assertNull(amount(""","feeDueCfa":0"""))
+        assertNull(amount(""","feeDueCfa":0,"storageFeeAssessed":false"""))
+        assertNull(amount(""","storageFeeAssessed":true"""))
+        assertEquals(0, amount(""","feeDueCfa":0,"storageFeeAssessed":true"""))
+        assertEquals(500, amount(""","feeDueCfa":500"""))
+        assertEquals(500, amount(""","feeDueCfa":500,"storageFeeAssessed":true"""))
+        assertNull(amount(""","feeDueCfa":500,"storageFeeAssessed":false"""))
+    }
+
     @Test fun inFlightRefreshCannotResurrectLogoutOrCrossAnAccountSwitch() = runTest {
         for (switchAccount in listOf(false, true)) {
             val began = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()

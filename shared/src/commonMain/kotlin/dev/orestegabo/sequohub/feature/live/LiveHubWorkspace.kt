@@ -40,6 +40,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private const val AccountDeletionRequestPath = "/api/account/deletion-requests"
+private val releasableStatuses = setOf("Deposited", "Delayed", "ReturnToSellerReview")
+private data class VerifiedPickupFee(val siteId: String, val parcelId: String, val amountCfa: Int?)
 
 @Composable
 fun HubSessionGate(settings: SettingsUiState, onSettingsChange: (SettingsUiState) -> Unit,
@@ -129,13 +131,16 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val returnKeyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() })
-    var sites by remember { mutableStateOf<List<AssignedHub>>(emptyList()) }; var site by remember { mutableStateOf<AssignedHub?>(null) }
+    var sites by remember { mutableStateOf<List<AssignedHub>?>(null) }
+    var site by remember { mutableStateOf<AssignedHub?>(null) }
     var snapshot by remember { mutableStateOf<LiveHubSnapshot?>(null) }; var selected by remember { mutableStateOf<LiveHubParcel?>(null) }
     var inbox by remember { mutableStateOf<List<LiveHubNotification>?>(null) }
     var tab by remember { mutableStateOf(0) }; var busy by remember { mutableStateOf(false) }; var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }; var pending by remember { mutableStateOf<HubWriteIntent?>(null) }
     var confirmation by remember { mutableStateOf<HubWriteIntent?>(null) }; var legal by remember { mutableStateOf(false) }
     var raw by remember { mutableStateOf("") }; var qr by remember { mutableStateOf(false) }; var identity by remember { mutableStateOf(false) }; var note by remember { mutableStateOf("") }
+    var verifiedPickupFee by remember { mutableStateOf<VerifiedPickupFee?>(null) }
+    var pickupDetailError by remember { mutableStateOf<String?>(null) }
     var returnId by remember { mutableStateOf("") }; var returnPin by remember { mutableStateOf("") }
     var legacyReturnId by remember { mutableStateOf(false) }
     var hours by remember { mutableStateOf<HubOpeningHoursResponse?>(null) }
@@ -156,14 +161,29 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
         onSettingsChange(settings.copy(themeMode = theme, language = language, quickScanOnOpen = value.quickScanOnOpen,
             soundFeedback = value.soundFeedback, largeLockerLabels = value.largeLockerLabels))
     }
-    fun clearCredential() { raw = ""; qr = false; identity = false; returnPin = "" }
+    fun updatePickupCredential(value: String) {
+        raw = value.take(256)
+        identity = false
+        verifiedPickupFee = null
+        pickupDetailError = null
+    }
+    fun clearCredential() {
+        updatePickupCredential("")
+        qr = false
+        returnPin = ""
+    }
     suspend fun load(target: AssignedHub, expected: Int) {
         val actual = repository.snapshot(target)
-        if (generation == expected) { snapshot = actual; hours = actual.openingHours; selected = selected?.let { old -> actual.parcels.firstOrNull { it.id == old.id } } }
+        if (generation == expected) {
+            verifiedPickupFee = null
+            snapshot = actual
+            hours = actual.openingHours
+            selected = selected?.let { old -> actual.parcels.firstOrNull { it.id == old.id } }
+        }
     }
     fun refresh(target: AssignedHub? = site) {
         if (busy) return
-        val expected = generation + 1; generation = expected; snapshot = null; selected = null; sites = emptyList(); site = null; inbox = null; hours = null; clearCredential(); error = null; notice = null; busy = true
+        val expected = generation + 1; generation = expected; snapshot = null; selected = null; sites = null; site = null; inbox = null; hours = null; clearCredential(); error = null; notice = null; busy = true
         scope.launch { try {
             val allowed = repository.sites()
             if (generation != expected) return@launch
@@ -228,6 +248,51 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
             }
         }
     }
+    fun verifyPickup(requestedParcel: LiveHubParcel? = null) {
+        val siteId = snapshot?.site?.id ?: return
+        val credential = raw
+        if (busy || pending != null || credential.isBlank()) return
+        val expected = generation
+        verifiedPickupFee = null
+        pickupDetailError = null
+        identity = false
+        error = null
+        notice = null
+        busy = true
+        scope.launch {
+            try {
+                val result = repository.scan(siteId, credential)
+                val parcelId = result.parcelId
+                require(result.workflowType == HubWorkflowType.CUSTOMER_PICKUP && parcelId != null)
+                require(result.blockingReason == null)
+                if (requestedParcel != null && requestedParcel.id != parcelId) {
+                    if (generation == expected) {
+                        pickupDetailError = t("This pickup code belongs to a different parcel.", "Ce code de retrait correspond à un autre colis.")
+                    }
+                    return@launch
+                }
+                val parcel = repository.parcel(siteId, parcelId)
+                if (generation != expected || raw != credential) return@launch
+                selected = parcel
+                qr = !credential.matches(Regex("[0-9]{6}"))
+                verifiedPickupFee = VerifiedPickupFee(siteId, parcel.id, result.assessedStorageFeeCfa)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                if (generation == expected) {
+                    val message = hubFailure(failure, settings.language)
+                    if (requestedParcel == null) {
+                        selected = null
+                        error = message
+                    } else {
+                        pickupDetailError = message
+                    }
+                }
+            } finally {
+                if (generation == expected) busy = false
+            }
+        }
+    }
+
     LaunchedEffect(repository) {
         refresh()
         try { applyPreferences(repository.preferences()) }
@@ -244,7 +309,12 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
         )
         SequoPageHeader(
             title = destinations[tab].label,
-            subtitle = "SEQUO HUB · " + (site?.name ?: t("Assigned relay", "Relais affecté")),
+            subtitle = "SEQUO HUB · " + (site?.name ?: when {
+                sites == null && error != null -> t("Relay unavailable", "Relais indisponible")
+                sites == null -> t("Loading assigned relays", "Chargement des relais affectés")
+                sites?.isEmpty() == true -> t("No relay assigned", "Aucun relais affecté")
+                else -> t("Choose a relay", "Choisir un relais")
+            }),
             actions = {
                 IconButton(enabled = !busy, onClick = { refresh() }) {
                     Icon(Icons.Filled.Refresh, contentDescription = t("Refresh", "Actualiser"))
@@ -263,8 +333,20 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
                 TextButton(enabled = !busy, onClick = { runWrite(intent) }) { Text(t("Retry same action", "Réessayer la même action")) }
                 TextButton(enabled = !busy, onClick = { pending = null; refresh() }) { Text(t("Refresh and review", "Actualiser et vérifier")) }
             } } }
-            if (!busy && error == null && sites.isEmpty()) Text(t("No relay is assigned to this account. Ask SEQUO to review the account and site membership.", "Aucun relais n'est affecté à ce compte. Demandez à SEQUO de vérifier son affectation."))
-            if (sites.size > 1) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { sites.forEach { candidate -> OutlinedButton(modifier = Modifier.fillMaxWidth(), enabled = !busy && pending == null, onClick = { site = candidate; refresh(candidate) }) { Text(candidate.name) } } }
+            if (!busy && error == null && sites?.isEmpty() == true) {
+                Text(t("No relay is assigned to this account. Ask SEQUO to review the account and site membership.", "Aucun relais n'est affecté à ce compte. Demandez à SEQUO de vérifier son affectation."))
+            }
+            sites?.takeIf { it.size > 1 }?.let { candidates ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    candidates.forEach { candidate ->
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !busy && pending == null,
+                            onClick = { refresh(candidate) },
+                        ) { Text(candidate.name) }
+                    }
+                }
+            }
             val actual = snapshot
             if (actual != null) when(tab) {
                 0 -> {
@@ -275,17 +357,21 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
                     actual.slots.chunked(3).forEach { row -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { row.forEach { slot -> SequoPanel(Modifier.weight(1f)) { Column(Modifier.padding(SequoDesign.CardPadding)) { Text(slot.lockerCode, style = if(settings.largeLockerLabels) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyMedium); Text(hubStatus(slot.status, settings.language), style = MaterialTheme.typography.labelSmall) } } } } }
                     Text(t("Parcels", "Colis"), style = MaterialTheme.typography.titleMedium)
                     if(actual.parcels.isEmpty()) Text(t("No parcel records at this relay.", "Aucun colis enregistré dans ce relais."))
-                    actual.parcels.forEach { parcel -> SequoPanel(Modifier.fillMaxWidth().clip(SequoDesign.CardShape).clickable(role = Role.Button) { selected = parcel; clearCredential(); note = "" }) {
+                    actual.parcels.forEach { parcel -> SequoPanel(Modifier.fillMaxWidth().clip(SequoDesign.CardShape).clickable(enabled = !busy, role = Role.Button) { selected = parcel; clearCredential(); note = "" }) {
                         Column(Modifier.padding(SequoDesign.CardPadding)) { Text(parcel.publicReference?.takeIf(String::isNotBlank) ?: parcel.id); Text(hubStatus(parcel.status, settings.language)); parcel.depositedAt?.let { Text(hubHistoryTimestamp(it), style = MaterialTheme.typography.bodySmall) }
                             if(parcel.custody?.reviewDue == true) Text(t("Operator review due", "Revue opérateur requise"), color = MaterialTheme.colorScheme.error)
                         }
                     } }
-                    HubTextField(value = raw, onValueChange = { raw = it.take(256) }, label = { Text(t("Manual QR / pickup code", "QR manuel / code de retrait")) }, modifier = Modifier.fillMaxWidth())
-                    Button(enabled = !busy && pending == null && raw.isNotBlank(), onClick = { val credential = raw; scope.launch { busy = true; error = null
-                        try { val result = repository.scan(actual.site.id, credential); require(result.parcelId != null) { t("This code is not a supported pickup. Use Returns for a return ID and PIN.", "Ce code ne correspond pas à un retrait pris en charge. Utilisez Retours avec l'identifiant et le PIN.") }
-                            require(result.blockingReason == null) { result.blockingReason.orEmpty() }; selected = repository.parcel(actual.site.id, result.parcelId); qr = !credential.matches(Regex("[0-9]{6}")); identity = false; notice = t("Assessed storage fee", "Frais de garde évalués") + ": ${result.feeDueCfa} CFA"
-                        } catch(e: Exception) { if(e is CancellationException) throw e; selected = null; error = hubFailure(e, settings.language) } finally { busy = false }
-                    } }) { Text(t("Resolve with server", "Vérifier sur le serveur")) }
+                    HubTextField(
+                        value = raw,
+                        onValueChange = ::updatePickupCredential,
+                        label = { Text(t("Manual QR / pickup code", "QR manuel / code de retrait")) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy,
+                    )
+                    Button(enabled = !busy && pending == null && raw.isNotBlank(), onClick = { verifyPickup() }) {
+                        Text(t("Resolve with server", "Vérifier sur le serveur"))
+                    }
                     Text(t("Enter the customer QR value or PIN manually. New deposits are recorded by assigned riders or SEQUO staff.", "Saisissez la valeur QR ou le PIN du client. Les nouveaux dépôts sont enregistrés par les livreurs affectés ou par SEQUO."), style = MaterialTheme.typography.bodySmall)
                 }
                 1 -> {
@@ -434,16 +520,46 @@ private fun LiveHubWorkspace(session: LiveHubSession, user: HubCurrentUser, sett
     selected?.let { parcel -> AlertDialog(onDismissRequest = { if(!busy) { selected = null; clearCredential() } }, title = { Text(t("Parcel detail", "Détail du colis")) }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(parcel.publicReference?.takeIf(String::isNotBlank) ?: parcel.id); Text(hubStatus(parcel.status, settings.language)); parcel.depositedAt?.let { Text(t("Deposited", "Déposé") + ": " + hubHistoryTimestamp(it)) }
-            parcel.custody?.let { Text(t("Fee eligibility", "Éligibilité aux frais") + ": ${it.storageFeeEligible}"); Text(t("Review due", "Revue requise") + ": ${it.reviewDueAt}") }
+            parcel.custody?.let { custody ->
+                val eligibility = when {
+                    !custody.feePolicyKnown -> t("Storage fee policy unavailable", "Règle des frais de garde indisponible")
+                    custody.storageFeeEligible -> t("Eligible for storage fees", "Éligible aux frais de garde")
+                    else -> t("Not eligible for storage fees", "Non éligible aux frais de garde")
+                }
+                Text(eligibility)
+                val reviewLabel = if (custody.reviewDue) t("Review required", "Revue requise")
+                    else t("Review deadline", "Échéance de revue")
+                Text("$reviewLabel · ${hubHistoryTimestamp(custody.reviewDueAt)}")
+            }
+            val fee = verifiedPickupFee?.takeIf { it.siteId == parcel.relayPointId && it.parcelId == parcel.id }
+            if (fee != null) {
+                val amount = fee.amountCfa
+                if (amount == null) Text(t("No verified storage fee assessment is available.", "Aucune évaluation des frais de garde n’a pu être confirmée."))
+                else Text(t("Assessed storage fee", "Frais de garde évalués") + " · $amount CFA")
+            }
+            pickupDetailError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             HubRecordHistory(hubHistoryRows(listOf(parcel), emptyList()), settings.language)
-            HubTextField(raw, { raw = it.take(256); identity = false }, label = { Text(t("Customer PIN or QR nonce", "PIN client ou contenu QR")) })
-            Row { Checkbox(qr, { qr = it; identity = false }); Text(t("QR value", "Valeur QR")) }
-            Row { Checkbox(identity, { identity = it }); Text(t("Customer identity checked against presented document", "Identité du client vérifiée sur le document présenté")) }
+            HubTextField(raw, ::updatePickupCredential, label = { Text(t("Customer PIN or QR nonce", "PIN client ou contenu QR")) }, enabled = !busy)
+            Row {
+                Checkbox(qr, {
+                    qr = it
+                    identity = false
+                    verifiedPickupFee = null
+                    pickupDetailError = null
+                }, enabled = !busy)
+                Text(t("QR value", "Valeur QR"))
+            }
+            if (parcel.status in releasableStatuses && fee == null) {
+                TextButton(enabled = !busy && pending == null && raw.isNotBlank(), onClick = { verifyPickup(parcel) }) {
+                    Text(t("Verify code and check fee", "Vérifier le code et les frais"))
+                }
+            }
+            Row { Checkbox(identity, { identity = it }, enabled = !busy); Text(t("Customer identity checked against presented document", "Identité du client vérifiée sur le document présenté")) }
             HubTextField(note, { note = it.take(1000) }, label = { Text(t("Problem note", "Note du problème")) })
             TextButton(enabled = !busy && pending == null && note.isNotBlank(), onClick = { confirmation = repository.problemIntent(parcel.id, note) }) { Text(t("Report problem", "Signaler un problème")) }
             Text(t("Confirm identity without taking a photograph.", "Vérifiez l'identité sans la photographier."), style = MaterialTheme.typography.bodySmall)
         }
-    }, confirmButton = { TextButton(enabled = !busy && pending == null && identity && raw.isNotBlank() && parcel.status in setOf("Deposited", "Delayed", "ReturnToSellerReview"), onClick = {
+    }, confirmButton = { TextButton(enabled = !busy && pending == null && identity && raw.isNotBlank() && parcel.status in releasableStatuses, onClick = {
         try { confirmation = repository.releaseIntent(parcel.relayPointId, parcel.id, raw, qr, identity) } catch(e: Exception) { error = hubFailure(e, settings.language) }
     }) { Text(t("Confirm handoff", "Confirmer la remise")) } }, dismissButton = { TextButton(enabled = !busy, onClick = { selected = null; clearCredential() }) { Text(t("Close", "Fermer")) } }) }
     confirmation?.let { intent ->
@@ -491,8 +607,9 @@ private fun HubTextField(
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     trailingIcon: (@Composable () -> Unit)? = null,
+    enabled: Boolean = true,
 ) {
-    OutlinedTextField(value = value, onValueChange = onValueChange,
+    OutlinedTextField(value = value, onValueChange = onValueChange, enabled = enabled,
         modifier = modifier.heightIn(min = SequoDesign.ControlHeight), label = label,
         singleLine = singleLine, keyboardOptions = keyboardOptions, keyboardActions = keyboardActions,
         trailingIcon = trailingIcon, shape = MaterialTheme.shapes.extraSmall)

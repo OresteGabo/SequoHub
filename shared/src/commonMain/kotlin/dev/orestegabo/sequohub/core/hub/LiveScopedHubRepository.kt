@@ -133,7 +133,7 @@ class LiveScopedHubRepository(private val session: LiveHubSession) : HubReposito
             actual.parcels.flatMap { p -> p.history.map { HubAuditItem(it.createdAt, it.type, p.id, HubAuditTone.Neutral) } }, HubConnectionState.Online)
     }
     override suspend fun resolveManualCode(hubId: String, code: String): HubScanUiResult = scan(hubId, code).let {
-        HubScanUiResult(when(it.workflowType) { HubWorkflowType.CUSTOMER_PICKUP -> HubWorkflowTypeUi.CustomerPickup; HubWorkflowType.CUSTOMER_RETURN_DROPOFF -> HubWorkflowTypeUi.CustomerReturnDropoff; else -> HubWorkflowTypeUi.Unknown }, it.parcelId ?: it.returnId ?: it.displayReference.orEmpty(), it.lockerId, it.identityVerificationRequired, it.feeDueCfa, it.blockingReason)
+        HubScanUiResult(when(it.workflowType) { HubWorkflowType.CUSTOMER_PICKUP -> HubWorkflowTypeUi.CustomerPickup; HubWorkflowType.CUSTOMER_RETURN_DROPOFF -> HubWorkflowTypeUi.CustomerReturnDropoff; else -> HubWorkflowTypeUi.Unknown }, it.parcelId ?: it.returnId ?: it.displayReference.orEmpty(), it.lockerId, it.identityVerificationRequired, it.feeDueCfa ?: 0, it.blockingReason)
     }
     override suspend fun setLockerMaintenance(hubId: String, lockerId: String, unavailable: Boolean): HubOperationResult {
         call<JsonElement>("/api/hub/lockers/${lockerId.encodeURLPathPart()}/availability", HttpMethod.Post,

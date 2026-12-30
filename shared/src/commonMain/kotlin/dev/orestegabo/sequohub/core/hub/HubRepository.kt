@@ -162,7 +162,7 @@ private fun HubScanResolutionResponse.toUiResult(): HubScanUiResult = HubScanUiR
     displayReference = displayReference ?: parcelId ?: returnId ?: collectionBatchId ?: "-",
     lockerId = lockerId,
     identityVerificationRequired = identityVerificationRequired,
-    feeDueCfa = feeDueCfa,
+    feeDueCfa = feeDueCfa ?: 0,
     blockingReason = blockingReason,
 )
 

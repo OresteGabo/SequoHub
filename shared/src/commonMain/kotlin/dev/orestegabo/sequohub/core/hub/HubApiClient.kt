@@ -153,9 +153,15 @@ data class HubScanResolutionResponse(
     val collectionBatchId: String? = null,
     val lockerId: String? = null,
     val identityVerificationRequired: Boolean = false,
-    val feeDueCfa: Int = 0,
+    val feeDueCfa: Int? = null,
     val blockingReason: String? = null,
-)
+    val storageFeeAssessed: Boolean? = null,
+) {
+    internal val assessedStorageFeeCfa: Int?
+        get() = feeDueCfa?.takeIf { amount ->
+            amount >= 0 && (storageFeeAssessed == true || (storageFeeAssessed == null && amount > 0))
+        }
+}
 
 @Serializable
 enum class HubScanCredentialType {
